@@ -711,6 +711,31 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self._send(200, p.read_bytes(), 'application/javascript')
                     return
 
+            if parts == ['api', 'calibration', 'status']:
+                cfg_path = ROOT / 'config' / 'calibrated.json'
+                report_path = Path(str(cfg_path) + '.report.json')
+                cfg = _json(cfg_path, {})
+                report = _json(report_path, {})
+                image_dir = ROOT / 'calibration' / 'camera_dataset' / 'frames'
+                image_count = len(list(image_dir.glob('*.jpg'))) if image_dir.exists() else 0
+                self._json_response({
+                    'config_exists': cfg_path.is_file(),
+                    'camera_calibrated': bool(cfg.get('camera_matrix')) and bool(report.get('camera_only')),
+                    'calibration_verified': bool(cfg.get('calibration_verified', False)),
+                    'camera': {
+                        'width': cfg.get('image_width'), 'height': cfg.get('image_height'),
+                        'fx': (cfg.get('camera_matrix') or [[None]])[0][0],
+                        'fy': (cfg.get('camera_matrix') or [[], [None]])[1][1] if len(cfg.get('camera_matrix') or []) > 1 else None,
+                        'distortion': cfg.get('distortion')
+                    },
+                    'camera_report': report,
+                    'uploaded_images': image_count,
+                    'imu_extrinsics_calibrated': bool(report.get('rotation_time', {}).get('converged', False)),
+                    'translation_measured': bool(report.get('rotation_time', {}).get('translation_measured', False)),
+                    'note': 'Camera intrinsics, camera-IMU rotation/time, translation, accelerometer calibration and room survey are separate stages.'
+                })
+                return
+
             if parts == ['api', 'system', 'info']:
                 self._json_response({
                     'ip': get_local_ip(),
@@ -939,6 +964,71 @@ class ApiHandler(BaseHTTPRequestHandler):
                     payload = json.loads(self.rfile.read(length).decode('utf-8'))
                 except Exception:
                     pass
+
+            if parts == ['api', 'calibration', 'upload']:
+                import base64
+                image_data = payload.get('image_base64', '')
+                if not image_data:
+                    self._json_response({'error': 'No image data supplied'}, 400); return
+                try:
+                    raw = base64.b64decode(image_data.split(',', 1)[-1], validate=True)
+                    image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+                    if image is None:
+                        raise ValueError('The uploaded file is not a readable image')
+                    frame_dir = ROOT / 'calibration' / 'camera_dataset' / 'frames'
+                    frame_dir.mkdir(parents=True, exist_ok=True)
+                    existing = len(list(frame_dir.glob('*.jpg')))
+                    if existing >= 80:
+                        self._json_response({'error': 'Maximum 80 calibration images reached. Clear the calibration image folder before starting a new set.'}, 400); return
+                    filename = f'calib_{int(time.time()*1000)}_{existing:03d}.jpg'
+                    cv2.imwrite(str(frame_dir / filename), image, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                    self._json_response({'status': 'uploaded', 'filename': filename, 'count': existing + 1, 'width': int(image.shape[1]), 'height': int(image.shape[0])})
+                    return
+                except Exception as exc:
+                    self._json_response({'error': str(exc)}, 400); return
+
+            if parts == ['api', 'calibration', 'clear']:
+                frame_dir = ROOT / 'calibration' / 'camera_dataset' / 'frames'
+                if frame_dir.exists():
+                    for f in frame_dir.glob('*'):
+                        if f.is_file(): f.unlink()
+                self._json_response({'status': 'cleared'}); return
+
+            if parts == ['api', 'calibration', 'run-camera']:
+                try:
+                    from .calibrate import camera
+                    cols = int(payload.get('columns', 9)); rows = int(payload.get('rows', 6))
+                    square_mm = float(payload.get('square_mm', 18.0))
+                    if not (3 <= cols <= 20 and 3 <= rows <= 20 and 1.0 <= square_mm <= 100.0):
+                        raise ValueError('Invalid checkerboard dimensions or square size')
+                    dataset = ROOT / 'calibration' / 'camera_dataset'
+                    output = ROOT / 'config' / 'calibrated.json'
+                    report = camera(dataset, output, cols, rows, square_mm / 1000.0)
+                    report['camera_only'] = True
+                    report['calibration_verified'] = False
+                    report['board'] = {'inner_corners_columns': cols, 'inner_corners_rows': rows, 'square_size_mm': square_mm}
+                    Path(str(output) + '.report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+                    self._json_response({'status': 'completed', 'report': report, 'config': str(output.relative_to(ROOT))})
+                except Exception as exc:
+                    self._json_response({'error': str(exc)}, 400)
+                return
+
+            if parts == ['api', 'calibration', 'run-rotation-time']:
+                try:
+                    session_id = str(payload.get('session_id', '')).strip()
+                    if not session_id: raise ValueError('Select a recorded session first')
+                    folder = _resolve(self.server.recordings_root, session_id)
+                    from .calibrate import rotation_time
+                    cfg_path = ROOT / 'config' / 'calibrated.json'
+                    if not cfg_path.is_file(): raise ValueError('Run camera intrinsic calibration first')
+                    report = rotation_time(folder, cfg_path, cfg_path, int(payload.get('marker_id', 0)))
+                    combined = _json(Path(str(cfg_path) + '.report.json'), {})
+                    combined['rotation_time'] = report
+                    Path(str(cfg_path) + '.report.json').write_text(json.dumps(combined, indent=2), encoding='utf-8')
+                    self._json_response({'status': 'completed', 'report': report})
+                except Exception as exc:
+                    self._json_response({'error': str(exc)}, 400)
+                return
 
             if parts == ['api', 'live', 'start']:
                 from .live_capture import LIVE_ENGINE

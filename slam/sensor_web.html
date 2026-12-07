@@ -11,7 +11,73 @@
     href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
     rel="stylesheet">
   <!-- Three.js and OrbitControls: Local Bundled first with CDN fallback -->
-  <script src="/three.min.js"></script>
+  <script src="/three.min.js">async function calibrationRequest(path, body={}) {
+  const response = await fetch(path, {method: body instanceof FormData ? 'POST' : 'POST',
+    headers: body instanceof FormData ? {} : {'Content-Type':'application/json'},
+    body: body instanceof FormData ? body : JSON.stringify(body)});
+  const data = await response.json();
+  if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+async function refreshCalibrationStatus() {
+  try {
+    const r = await fetch('/api/calibration/status'); const d = await r.json();
+    const summary = document.getElementById('cal-status-summary');
+    if (summary) summary.textContent = `Camera images: ${d.uploaded_images || 0} · Camera intrinsics: ${d.camera_calibrated ? 'CALIBRATED' : 'NOT RUN'} · Full calibration verified: ${d.calibration_verified ? 'YES' : 'NO'}`;
+    const up = document.getElementById('cal-upload-status');
+    if (up) up.textContent = `${d.uploaded_images || 0} images uploaded. Minimum 12 usable checkerboard views required.`;
+    const overall = document.getElementById('cal-overall-status');
+    if (overall) overall.textContent = d.calibration_verified ? 'VERIFIED' : 'PARTIAL / NOT VERIFIED';
+    const stages = [
+      ['Camera intrinsics',d.camera_calibrated,'Computed from uploaded checkerboard views'],
+      ['Camera–IMU rotation / time',d.imu_extrinsics_calibrated,'Requires multi-axis motion with fixed marker'],
+      ['Camera–IMU translation',d.translation_measured,'Must be measured or full-calibrated'],
+      ['Accelerometer scale / alignment',false,'Requires multi-orientation calibration'],
+      ['Room survey / marker coordinates',false,'Requires measured room geometry'],
+      ['Independent validation',false,'Requires held-out images and validation run']
+    ];
+    const list=document.getElementById('cal-stage-list');
+    if(list) list.innerHTML=stages.map(x=>`<div style="padding:10px;border:1px solid #334155;border-radius:8px;background:#0b1220;"><b style="color:${x[1]?'#34d399':'#fbbf24'}">${x[1]?'✓':'○'} ${x[0]}</b><div style="color:#94a3b8;font-size:11px;margin-top:4px;">${x[2]}</div></div>`).join('');
+    const cam=document.getElementById('cal-camera-result');
+    if(cam && d.camera_report && d.camera_report.reprojection_rms_px !== undefined) cam.textContent=`Last result: ${d.camera_report.views} views · reprojection RMS ${Number(d.camera_report.reprojection_rms_px).toFixed(3)} px · ${d.camera.width}×${d.camera.height}`;
+  } catch(e) { const el=document.getElementById('cal-status-summary'); if(el) el.textContent='Could not load calibration status: '+e.message; }
+}
+async function uploadCalibrationImages() {
+  const input=document.getElementById('cal-images'), files=Array.from(input.files||[]);
+  if(!files.length){alert('Select calibration images first.');return;}
+  const status=document.getElementById('cal-upload-status'); let ok=0;
+  for(const file of files){
+    try {
+      const dataUrl=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file);});
+      await calibrationRequest('/api/calibration/upload',{image_base64:dataUrl}); ok++;
+      status.textContent=`Uploaded ${ok}/${files.length} selected images…`;
+    } catch(e){status.textContent=`Stopped after ${ok} uploads: ${e.message}`;break;}
+  }
+  input.value=''; await refreshCalibrationStatus();
+}
+async function clearCalibrationImages(){
+  if(!confirm('Clear all uploaded calibration images?'))return;
+  try{await calibrationRequest('/api/calibration/clear',{});document.getElementById('cal-camera-result').textContent='Image set cleared.';await refreshCalibrationStatus();}
+  catch(e){alert(e.message);}
+}
+async function runCameraCalibration(){
+  const body={columns:Number(document.getElementById('cal-cols').value),rows:Number(document.getElementById('cal-rows').value),square_mm:Number(document.getElementById('cal-square').value)};
+  const out=document.getElementById('cal-camera-result');out.textContent='Calibrating…';
+  try{const r=await calibrationRequest('/api/calibration/run-camera',body);out.textContent=`SUCCESS · ${r.report.views} usable views · reprojection RMS ${r.report.reprojection_rms_px.toFixed(3)} px. Camera intrinsics saved to ${r.config}. Full-system verification remains separate.`;await refreshCalibrationStatus();}
+  catch(e){out.textContent='Calibration failed: '+e.message;}
+}
+async function runRotationTimeCalibration(){
+  const session_id=document.getElementById('cal-session-select').value;
+  const marker_id=Number(document.getElementById('cal-marker-id').value);
+  const out=document.getElementById('cal-imu-result');out.textContent='Estimating…';
+  try{const r=await calibrationRequest('/api/calibration/run-rotation-time',{session_id,marker_id});out.textContent=`SUCCESS · ${r.report.pairs} visual/gyro pairs · rotation RMS ${r.report.rms_rotation_rad.toFixed(5)} rad · time offset ${r.report.camera_imu_offset_s.toFixed(6)} s. Translation was not estimated.`;await refreshCalibrationStatus();}
+  catch(e){out.textContent='Calibration failed: '+e.message;}
+}
+async function loadCalibrationSessions(){
+  try{const r=await fetch('/api/sessions');const d=await r.json();const el=document.getElementById('cal-session-select');if(!el)return;el.innerHTML='<option value="">Select recorded session</option>'+(d.sessions||[]).map(x=>`<option value="${x.id}">${x.id}</option>`).join('');}catch(e){}
+}
+document.addEventListener('DOMContentLoaded',()=>{refreshCalibrationStatus();loadCalibrationSessions();});
+</script>
   <script>
     if (!window.THREE) {
       document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"><\/script>');
@@ -573,6 +639,28 @@
       overflow-y: auto;
       line-height: 1.6;
     }
+
+    .graph-section { margin: 14px 0 18px; }
+    .graph-section-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:16px 18px; border-bottom:1px solid var(--card-border); }
+    .graph-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; padding:14px; }
+    .graph-dashboard { display:flex; flex-direction:column; gap:16px; scroll-margin-top:18px; }
+    .graph-dashboard .graph-section { border:1px solid rgba(56,189,248,.24); box-shadow:0 10px 32px rgba(0,0,0,.18); }
+    .graph-dashboard .graph-section-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; padding:16px 18px; border-bottom:1px solid var(--card-border); }
+    .graph-dashboard .graph-grid { padding:14px; }
+    .graph-dashboard .graph-card { min-height:290px; }
+    .graph-dashboard .graph-canvas { height:238px; }
+    .top-map-panel { width:100%; }
+    #live-top-map, #rec-top-map { height: min(68vh, 680px) !important; min-height:480px; }
+    @media (max-width:900px) { #live-top-map, #rec-top-map { height:480px !important; min-height:380px; } }
+    .graph-card { min-width:0; background:rgba(5,10,21,.72); border:1px solid rgba(148,163,184,.16); border-radius:12px; padding:12px; }
+    .graph-card h3 { font-size:13px; font-weight:700; color:#e2e8f0; margin:0 0 4px; }
+    .graph-card p { font-size:11px; color:#94a3b8; margin:0 0 8px; }
+    .graph-canvas { display:block; width:100%; height:238px; background:#070c18; border-radius:8px; }
+    .graph-status { padding:8px 14px; color:#94a3b8; font:11px var(--mono); border-top:1px solid var(--card-border); }
+    .graph-key { display:flex; flex-wrap:wrap; gap:10px; font-size:10px; color:#cbd5e1; margin-top:8px; }
+    .graph-key span { display:inline-flex; align-items:center; gap:5px; }
+    .graph-key i { width:16px; height:3px; display:inline-block; border-radius:2px; }
+    @media (max-width:900px) { .graph-grid { grid-template-columns:1fr; } }
   </style>
 </head>
 
@@ -605,11 +693,13 @@
     <nav class="tab-nav">
       <button class="tab-btn live-tab active" data-tab="tab-live">🔴 Live Capturing & 3D Room Studio</button>
       <button class="tab-btn" data-tab="tab-slam">🗺️ Recorded Trajectories & Datasets</button>
+      <button class="tab-btn" data-tab="tab-graphs">📈 Graphs & Analytics</button>
       <button class="tab-btn" data-tab="tab-scorecard">📊 Baseline vs SLAM Scorecard</button>
       <button class="tab-btn" data-tab="tab-experiments">🧪 Benchmark Experiments (5 Scenarios)</button>
       <button class="tab-btn" data-tab="tab-video">🎬 Video Player & Keypoints</button>
       <button class="tab-btn" data-tab="tab-sensors">📈 Phone Sensors Analytics</button>
       <button class="tab-btn" data-tab="tab-markers">🖨️ ArUco Marker Print Studio</button>
+      <button class="tab-btn" data-tab="tab-calibration">🎯 Calibration Studio</button>
     </nav>
 
     <!-- ========================================== -->
@@ -658,6 +748,12 @@
           <div>Token: <strong id="card-tok-val" style="color:#fbbf24;">1234</strong></div>
           <div id="card-status-pill" style="padding:2px 8px; border-radius:4px; font-size:11px; background:rgba(16, 185, 129, 0.15); color:#34d399; font-weight:700;">TCP LISTENING</div>
         </div>
+      </div>
+
+      <div class="live-panel top-map-panel" style="margin-top:16px;">
+        <div class="live-panel-header"><div><strong>2D TOP-DOWN SLAM MAP</strong><div style="font-size:11px;color:#94a3b8;margin-top:3px;">Live camera trajectory · X–Z floor plane (Y-up) · equal axis scale</div></div><div style="display:flex;gap:6px;"><button class="btn" onclick="fitTopMap('live')">Fit map</button><button class="btn" onclick="resetTopMap('live')">Reset view</button></div></div>
+        <canvas id="live-top-map" style="display:block;width:100%;height:500px;background:#070c18;border:1px solid rgba(148,163,184,.18);border-radius:8px;touch-action:none;"></canvas>
+        <div id="live-top-map-status" style="padding:8px 12px;color:#94a3b8;font:11px var(--mono);">Waiting for live trajectory. Coordinates remain in estimator world units until metric scale is verified.</div>
       </div>
 
       <!-- Live Dual Split Studio -->
@@ -731,19 +827,6 @@
               <span><strong>Waypoints:</strong> <span id="live-traj-count">0</span></span>
             </div>
 
-            <!-- Floating 2D Top-Down Path Radar Minimap -->
-            <div style="position:absolute; bottom:14px; right:14px; background:rgba(10, 15, 30, 0.94); border:1px solid rgba(56, 189, 248, 0.45); border-radius:10px; padding:10px 12px; z-index:10; pointer-events:auto; box-shadow:0 8px 24px rgba(0,0,0,0.65);">
-              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; font-family:var(--font);">
-                <span style="font-size:10px; font-weight:700; color:#38bdf8; text-transform:uppercase; letter-spacing:0.5px;">📍 2D Motion Path Radar</span>
-                <span id="radar-dist-tag" style="font-size:10px; font-family:var(--mono); color:#34d399; font-weight:700;">0.00 m</span>
-              </div>
-              <canvas id="live-minimap-canvas" width="160" height="200" style="border-radius:6px; background:#050811; border:1px solid rgba(255,255,255,0.08); display:block;"></canvas>
-              <div style="display:flex; justify-content:space-between; margin-top:6px; font-size:10px; color:#94a3b8; font-family:var(--mono);">
-                <span>Room: 4×5m</span>
-                <span id="radar-speed-tag" style="color:#fbbf24;">0.0 m/s</span>
-              </div>
-            </div>
-
             <div class="viewer-legend">
               <div class="legend-item"><span class="legend-color" style="background:#00f5ff; box-shadow:0 0 8px #00f5ff;"></span><span>3D Motion Ribbon</span></div>
               <div class="legend-item"><span class="legend-color" style="background:#10b981;"></span><span>Floor Grid Track</span></div>
@@ -753,6 +836,8 @@
           </div>
         </div>
       </div>
+
+
     </section>
 
     <!-- ========================================== -->
@@ -783,6 +868,12 @@
             style="color:var(--success);">—</span><span class="sub">3D room anchors</span></div>
         <div class="metric-card"><span class="title">Tracking State</span><span class="value"
             id="val-tracking-state">—</span><span class="sub" id="val-runtime">Runtime: —</span></div>
+      </div>
+
+      <div class="live-panel top-map-panel" style="margin-top:16px;">
+        <div class="live-panel-header"><div><strong>2D TOP-DOWN RECORDED SLAM MAP</strong><div style="font-size:11px;color:#94a3b8;margin-top:3px;">Recorded trajectory · X–Y floor plane (Z-up) · equal axis scale</div></div><div style="display:flex;gap:6px;"><button class="btn" onclick="fitTopMap('rec')">Fit map</button><button class="btn" onclick="resetTopMap('rec')">Reset view</button></div></div>
+        <canvas id="rec-top-map" style="display:block;width:100%;height:500px;background:#070c18;border:1px solid rgba(148,163,184,.18);border-radius:8px;touch-action:none;"></canvas>
+        <div id="rec-top-map-status" style="padding:8px 12px;color:#94a3b8;font:11px var(--mono);">Select a recorded session to display its trajectory. Coordinates remain in estimator world units until metric scale is verified.</div>
       </div>
 
       <!-- Recorded Dual Split Studio -->
@@ -884,19 +975,6 @@
               <span><strong>Waypoints:</strong> <span id="rec-overlay-count">0</span></span>
             </div>
 
-            <!-- Floating 2D Motion Path Radar Minimap -->
-            <div style="position:absolute; bottom:14px; right:14px; background:rgba(10, 15, 30, 0.94); border:1px solid rgba(56, 189, 248, 0.45); border-radius:10px; padding:10px 12px; z-index:10; pointer-events:auto; box-shadow:0 8px 24px rgba(0,0,0,0.65);">
-              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; font-family:var(--font);">
-                <span style="font-size:10px; font-weight:700; color:#38bdf8; text-transform:uppercase; letter-spacing:0.5px;">📍 2D Motion Path Radar</span>
-                <span id="rec-radar-dist-tag" style="font-size:10px; font-family:var(--mono); color:#34d399; font-weight:700;">0.00 m</span>
-              </div>
-              <canvas id="rec-minimap-canvas" width="160" height="200" style="border-radius:6px; background:#050811; border:1px solid rgba(255,255,255,0.08); display:block;"></canvas>
-              <div style="display:flex; justify-content:space-between; margin-top:6px; font-size:10px; color:#94a3b8; font-family:var(--mono);">
-                <span>Room: 4×5m</span>
-                <span id="rec-radar-idx-tag" style="color:#fbbf24;">Pt: 0 / 0</span>
-              </div>
-            </div>
-
             <div class="viewer-legend">
               <div class="legend-item"><span class="legend-color" style="background:#00f5ff; box-shadow:0 0 8px #00f5ff;"></span><span>3D Motion Ribbon (Spline)</span></div>
               <div class="legend-item"><span class="legend-color" style="background:#10b981;"></span><span>Floor Grid Track</span></div>
@@ -932,6 +1010,61 @@
             </tr>
           </tbody>
         </table>
+      </div>
+    </section>
+
+    <section id="tab-graphs" class="graph-dashboard">
+      <div class="live-panel graph-section">
+        <div class="graph-section-head"><div><strong style="font-size:16px;color:#38bdf8;">LIVE MOTION GRAPHS</strong><p style="font-size:12px;color:#94a3b8;margin-top:4px;">Updated from the live estimator trajectory. Graphs remain empty until real live samples are received.</p></div><span class="status-badge" id="live-graph-status">WAITING FOR LIVE SAMPLES</span></div>
+        <div class="graph-grid">
+          <div class="graph-card">
+            <h3>3D Position vs Time</h3><p>X, Y and Z position components against elapsed time.</p>
+            <canvas id="live-position-chart" class="graph-canvas" width="900" height="238"></canvas>
+            <div class="graph-key"><span><i style="background:#38bdf8"></i>X</span><span><i style="background:#34d399"></i>Y</span><span><i style="background:#fbbf24"></i>Z</span></div>
+          </div>
+          <div class="graph-card">
+            <h3>Speed vs Time</h3><p>Reported estimator speed in its configured units.</p>
+            <canvas id="live-speed-chart" class="graph-canvas" width="900" height="238"></canvas>
+            <div class="graph-key"><span><i style="background:#fbbf24"></i>Speed</span></div>
+          </div>
+          <div class="graph-card">
+            <h3>Heading vs Time</h3><p>Yaw from the recorded orientation quaternion; path direction is used only when orientation is unavailable.</p>
+            <canvas id="live-heading-chart" class="graph-canvas" width="900" height="238"></canvas>
+            <div class="graph-key"><span><i style="background:#c084fc"></i>Yaw / path heading</span></div>
+          </div>
+          <div class="graph-card">
+            <h3>Position Uncertainty vs Time</h3><p>Horizontal position uncertainty (1σ), when provided by the estimator.</p>
+            <canvas id="live-uncertainty-chart" class="graph-canvas" width="900" height="238"></canvas>
+            <div class="graph-key"><span><i style="background:#fb7185"></i>Horizontal 1σ</span></div>
+          </div>
+        </div>
+        <div class="graph-status">Live graph values are taken from the estimator samples. Units are metric only when the active calibration/scale is verified.</div>
+      </div>
+      <div class="live-panel graph-section">
+        <div class="graph-section-head"><div><strong style="font-size:16px;color:#34d399;">RECORDED SESSION GRAPHS</strong><p style="font-size:12px;color:#94a3b8;margin-top:4px;">Select a session in Recorded Trajectories. The vertical cursor follows the playback frame.</p></div><span class="status-badge" id="rec-graph-status">NO RECORDED SESSION</span></div>
+        <div class="graph-grid">
+          <div class="graph-card">
+            <h3>3D Position vs Time</h3><p>Recorded X, Y and Z position components.</p>
+            <canvas id="rec-position-chart" class="graph-canvas" width="900" height="238"></canvas>
+            <div class="graph-key"><span><i style="background:#38bdf8"></i>X</span><span><i style="background:#34d399"></i>Y</span><span><i style="background:#fbbf24"></i>Z</span></div>
+          </div>
+          <div class="graph-card">
+            <h3>Speed vs Time</h3><p>Recorded estimator speed or speed derived from consecutive poses and timestamps.</p>
+            <canvas id="rec-speed-chart" class="graph-canvas" width="900" height="238"></canvas>
+            <div class="graph-key"><span><i style="background:#fbbf24"></i>Speed</span></div>
+          </div>
+          <div class="graph-card">
+            <h3>Heading vs Time</h3><p>Yaw from recorded orientation; otherwise estimated path direction.</p>
+            <canvas id="rec-heading-chart" class="graph-canvas" width="900" height="238"></canvas>
+            <div class="graph-key"><span><i style="background:#c084fc"></i>Yaw / path heading</span></div>
+          </div>
+          <div class="graph-card">
+            <h3>Position Uncertainty vs Time</h3><p>Horizontal position uncertainty (1σ), when available.</p>
+            <canvas id="rec-uncertainty-chart" class="graph-canvas" width="900" height="238"></canvas>
+            <div class="graph-key"><span><i style="background:#fb7185"></i>Horizontal 1σ</span></div>
+          </div>
+        </div>
+        <div class="graph-status">Recorded graph cursor is synchronized to the current playback timestamp. Missing fields are shown as unavailable rather than fabricated.</div>
       </div>
     </section>
 
@@ -1063,6 +1196,50 @@
       </div>
       <div class="marker-preview-grid" id="marker-print-grid"></div>
     </section>
+
+    <!-- CALIBRATION STUDIO -->
+    <section id="tab-calibration" class="tab-content">
+      <div class="live-panel" style="padding:20px;margin-bottom:16px;">
+        <div class="live-panel-header"><strong style="font-size:18px;color:#38bdf8;">CALIBRATION STUDIO</strong><span id="cal-overall-status" class="status-badge">NOT VERIFIED</span></div>
+        <p style="color:#94a3b8;font-size:13px;margin:12px 0;">Calibrate the camera using images of the printed checkerboard, then optionally estimate camera–IMU rotation and time offset from a recorded sequence. Each stage reports its own status; the application will not mark the entire system verified automatically.</p>
+        <div id="cal-status-summary" style="font:12px var(--mono);color:#cbd5e1;padding:10px;background:#070c18;border-radius:8px;">Loading calibration status…</div>
+      </div>
+
+      <div class="live-panel" style="padding:20px;margin-bottom:16px;">
+        <h3 style="color:#38bdf8;margin-bottom:8px;">1. Camera Intrinsic Calibration</h3>
+        <p style="font-size:12px;color:#94a3b8;margin-bottom:12px;">Capture at least 12 sharp images of the same checkerboard. Vary distance, tilt and image position; include all four image corners. Use the same camera and resolution as the SLAM session.</p>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end;">
+          <label style="font-size:12px;">Inner corners across<input id="cal-cols" type="number" min="3" max="20" value="9" style="display:block;width:110px;margin-top:5px;padding:8px;background:#0f172a;color:white;border:1px solid #334155;border-radius:6px;"></label>
+          <label style="font-size:12px;">Inner corners down<input id="cal-rows" type="number" min="3" max="20" value="6" style="display:block;width:110px;margin-top:5px;padding:8px;background:#0f172a;color:white;border:1px solid #334155;border-radius:6px;"></label>
+          <label style="font-size:12px;">Square size (mm)<input id="cal-square" type="number" min="1" max="100" step="0.1" value="18" style="display:block;width:130px;margin-top:5px;padding:8px;background:#0f172a;color:white;border:1px solid #334155;border-radius:6px;"></label>
+        </div>
+        <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+          <input id="cal-images" type="file" accept="image/*" multiple style="max-width:100%;color:#cbd5e1;">
+          <button class="btn btn-primary" onclick="uploadCalibrationImages()">Upload selected images</button>
+          <button class="btn" onclick="clearCalibrationImages()">Clear image set</button>
+          <button class="btn btn-success" onclick="runCameraCalibration()">Run camera calibration</button>
+        </div>
+        <div id="cal-upload-status" style="font:12px var(--mono);color:#94a3b8;margin-top:10px;">0 images uploaded. Minimum 12 usable views required.</div>
+        <div id="cal-camera-result" style="margin-top:12px;color:#cbd5e1;font-size:12px;"></div>
+      </div>
+
+      <div class="live-panel" style="padding:20px;margin-bottom:16px;">
+        <h3 style="color:#38bdf8;margin-bottom:8px;">2. Camera–IMU Rotation and Time Offset</h3>
+        <p style="font-size:12px;color:#94a3b8;margin-bottom:12px;">Select a recorded session where a fixed ArUco marker remains visible while the phone rotates around at least two axes. This estimates rotation, gyro bias and time offset. It does not estimate camera–IMU translation.</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+          <select id="cal-session-select" style="min-width:280px;padding:9px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;"><option value="">Select recorded session</option></select>
+          <label style="font-size:12px;">Fixed marker ID <input id="cal-marker-id" type="number" min="0" max="249" value="0" style="width:70px;padding:8px;background:#0f172a;color:white;border:1px solid #334155;border-radius:6px;"></label>
+          <button class="btn btn-primary" onclick="runRotationTimeCalibration()">Estimate rotation + time offset</button>
+        </div>
+        <div id="cal-imu-result" style="margin-top:12px;color:#cbd5e1;font-size:12px;"></div>
+      </div>
+
+      <div class="live-panel" style="padding:20px;">
+        <h3 style="color:#38bdf8;margin-bottom:8px;">3. Calibration Integrity Checklist</h3>
+        <div id="cal-stage-list" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;"></div>
+        <p style="font-size:12px;color:#fbbf24;margin-top:12px;">Important: camera–IMU translation must be measured or estimated with a full calibration method. Accelerometer scale/misalignment, room survey and independent validation are separate stages. Do not claim metric room accuracy until these are verified.</p>
+      </div>
+    </section>
   </main>
 
   <!-- JavaScript -->
@@ -1122,6 +1299,11 @@
           document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
           btn.classList.add('active');
           const tabId = btn.getAttribute('data-tab');
+          if (tabId === 'tab-graphs') {
+            document.getElementById('tab-graphs').scrollIntoView({behavior:'smooth', block:'start'});
+            setTimeout(() => { drawTrajectoryGraphs('live'); drawTrajectoryGraphs('rec', recCurrentIndex); }, 120);
+            return;
+          }
           document.getElementById(tabId).classList.add('active');
           if (tabId === 'tab-live') { onLiveResize(); setTimeout(onLiveResize, 60); }
           if (tabId === 'tab-slam') { onRecResize(); setTimeout(onRecResize, 60); }
@@ -1361,11 +1543,9 @@
       if (livePlumbLine) livePlumbLine.geometry.setFromPoints([]);
       if (liveStartMarker) liveStartMarker.visible = false;
       document.getElementById('live-traj-count').innerText = '0';
-      const canvas = document.getElementById('live-minimap-canvas');
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-      }
+      liveGraphSamples = [];
+      resetTopMap('live');
+      drawTrajectoryGraphs('live');
     });
 
     const simWalkBtn = document.getElementById('btn-sim-walk');
@@ -1431,6 +1611,8 @@
       try {
         const res = await fetch('/api/live/state');
         const st = await res.json();
+        liveGraphSamples = Array.isArray(st.recent_trajectory) ? st.recent_trajectory : [];
+        drawTrajectoryGraphs('live');
         if (st.running && !isLiveCapturing) {
           isLiveCapturing = true;
           updateLiveButtonState();
@@ -1639,8 +1821,8 @@
           }
         }
 
-        // 5. Draw 2D Top-Down Path Radar
-        drawLiveMinimap(st);
+        // 5. Update the primary 2D top-down map
+        bindTopMapInteractions('live-top-map','live'); drawTopMap('live');
 
         // 6. Highlight Visible Wall Markers
         Object.keys(liveMarkerMeshes).forEach(mid => {
@@ -1662,170 +1844,245 @@
     }
 
     // ==========================================
-    // 2D TOP-DOWN PATH RADAR MINIMAP
+    // TRAJECTORY GRAPH ANALYTICS (LIVE + RECORDED)
     // ==========================================
-    function drawLiveMinimap(st) {
-      const canvas = document.getElementById('live-minimap-canvas');
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      const w = canvas.width;
-      const h = canvas.height;
+    let liveGraphSamples = [];
+    const GRAPH_COLORS = ['#38bdf8', '#34d399', '#fbbf24', '#c084fc', '#fb7185'];
+
+    function graphNormalize(samples, mode) {
+      const src = Array.isArray(samples) ? samples : [];
+      const out = [];
+      for (let i = 0; i < src.length; i++) {
+        const p = src[i] || {};
+        const t0 = Number(p.t ?? p.timestamp_s ?? p.time_s);
+        const t = Number.isFinite(t0) ? t0 : NaN;
+        const x = Number(p.x), y = Number(p.y), z = Number(p.z);
+        if (!Number.isFinite(t) || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+        let speed = Number(p.speed);
+        if (!Number.isFinite(speed) && out.length) {
+          const prev = out[out.length - 1], dt = t - prev.t;
+          if (dt > 0) speed = Math.hypot(x-prev.x, y-prev.y, z-prev.z) / dt;
+        }
+        let yaw = Number(p.yaw_deg);
+        if (!Number.isFinite(yaw) && [p.qx,p.qy,p.qz,p.qw].every(v => Number.isFinite(Number(v)))) {
+          const qx=Number(p.qx), qy=Number(p.qy), qz=Number(p.qz), qw=Number(p.qw);
+          yaw = (mode === 'live' ? Math.atan2(2*(qw*qy+qx*qz), 1-2*(qy*qy+qz*qz)) : Math.atan2(2*(qw*qz+qx*qy), 1-2*(qy*qy+qz*qz)))*180/Math.PI;
+        }
+        if (!Number.isFinite(yaw) && out.length) {
+          const prev=out[out.length-1], dx=x-prev.x, dv=(mode === 'live' ? z-prev.z : y-prev.y);
+          if (Math.hypot(dx,dv)>1e-6) yaw=(mode === 'live' ? Math.atan2(dx,dv) : Math.atan2(dv,dx))*180/Math.PI;
+        }
+        let sx = Number(p.sigma_x ?? (Array.isArray(p.sigma) ? p.sigma[0] : NaN));
+        let sz = Number(mode === 'live' ? (p.sigma_z ?? (Array.isArray(p.sigma) ? p.sigma[2] : NaN)) : (p.sigma_y ?? (Array.isArray(p.sigma) ? p.sigma[1] : NaN)));
+        let unc = Number.isFinite(sx) && Number.isFinite(sz) ? Math.sqrt((sx*sx+sz*sz)/2) : NaN;
+        out.push({ t, x, y, z, speed: Number.isFinite(speed) ? speed : NaN, yaw: Number.isFinite(yaw) ? yaw : NaN, uncertainty: unc });
+      }
+      return out;
+    }
+
+    function drawOneGraph(canvasId, points, series, yLabel, cursorTime, emptyText) {
+      const canvas=document.getElementById(canvasId); if(!canvas)return;
+      const cssW=Math.max(320,canvas.clientWidth||900), cssH=canvas.clientHeight||238, dpr=Math.max(1,window.devicePixelRatio||1);
+      if(canvas.width!==Math.round(cssW*dpr)||canvas.height!==Math.round(cssH*dpr)){canvas.width=Math.round(cssW*dpr);canvas.height=Math.round(cssH*dpr);}
+      const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,cssW,cssH);ctx.fillStyle='#070c18';ctx.fillRect(0,0,cssW,cssH);
+      const validSeries=series.map(s=>({...s,values:points.map(p=>Number(p[s.key])).filter(Number.isFinite)})).filter(s=>s.values.length>0);
+      if(!points.length||!validSeries.length){ctx.fillStyle='#94a3b8';ctx.font='12px Outfit, sans-serif';ctx.textAlign='center';ctx.fillText(emptyText||'No trajectory samples available',cssW/2,cssH/2);return;}
+      const left=58,right=18,top=16,bottom=34, plotW=cssW-left-right,plotH=cssH-top-bottom;
+      const tMin=points[0].t,tMax=points[points.length-1].t;
+      if(!Number.isFinite(tMin)||!Number.isFinite(tMax)||tMax<tMin){ctx.fillStyle='#94a3b8';ctx.textAlign='center';ctx.fillText('Valid timestamps are unavailable',cssW/2,cssH/2);return;}
+      const all=validSeries.flatMap(s=>points.map(p=>Number(p[s.key])).filter(Number.isFinite));
+      let yMin=Math.min(...all),yMax=Math.max(...all);if(!Number.isFinite(yMin)||!Number.isFinite(yMax)){return;}
+      if(Math.abs(yMax-yMin)<1e-8){const pad=Math.max(.1,Math.abs(yMax)*.08);yMin-=pad;yMax+=pad;}else{const pad=(yMax-yMin)*.12;yMin-=pad;yMax+=pad;}
+      const xAt=t=>left+(tMax===tMin?.5:(t-tMin)/(tMax-tMin))*plotW;
+      const yAt=v=>top+(yMax-v)/(yMax-yMin)*plotH;
+      ctx.font='10px JetBrains Mono, monospace';ctx.lineWidth=1;
+      for(let i=0;i<=4;i++){const y=top+plotH*i/4,val=yMax-(yMax-yMin)*i/4;ctx.strokeStyle='rgba(148,163,184,.16)';ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(cssW-right,y);ctx.stroke();ctx.fillStyle='#94a3b8';ctx.textAlign='right';ctx.fillText(val.toFixed(Math.abs(yMax-yMin)<2?2:1),left-8,y+3);}
+      for(let i=0;i<=4;i++){const x=left+plotW*i/4,t=tMin+(tMax-tMin)*i/4;ctx.strokeStyle='rgba(148,163,184,.10)';ctx.beginPath();ctx.moveTo(x,top);ctx.lineTo(x,top+plotH);ctx.stroke();ctx.fillStyle='#94a3b8';ctx.textAlign='center';ctx.fillText(t.toFixed(1),x,cssH-13);}
+      ctx.save();ctx.beginPath();ctx.rect(left,top,plotW,plotH);ctx.clip();
+      validSeries.forEach((ser,si)=>{ctx.beginPath();let started=false;points.forEach(p=>{const v=Number(p[ser.key]);if(!Number.isFinite(v)){started=false;return;}const x=xAt(p.t),y=yAt(v);if(!started){ctx.moveTo(x,y);started=true;}else ctx.lineTo(x,y);});ctx.strokeStyle=ser.color||GRAPH_COLORS[si%GRAPH_COLORS.length];ctx.lineWidth=2;ctx.lineJoin='round';ctx.lineCap='round';ctx.shadowColor=ser.color||GRAPH_COLORS[si%GRAPH_COLORS.length];ctx.shadowBlur=4;ctx.stroke();ctx.shadowBlur=0;});
+      if(Number.isFinite(cursorTime)&&cursorTime>=tMin&&cursorTime<=tMax){const x=xAt(cursorTime);ctx.strokeStyle='#f8fafc';ctx.lineWidth=1.2;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(x,top);ctx.lineTo(x,top+plotH);ctx.stroke();ctx.setLineDash([]);}
+      ctx.restore();
+      ctx.fillStyle='#cbd5e1';ctx.textAlign='left';ctx.font='10px Outfit, sans-serif';ctx.fillText(yLabel,8,12);
+      ctx.textAlign='right';ctx.fillStyle='#94a3b8';ctx.fillText('Time (s)',cssW-right,cssH-2);
+    }
+
+    function drawTrajectoryGraphs(mode, cursorIndex=null) {
+      const raw=mode==='live'?liveGraphSamples:recTrajectory;
+      const pts=graphNormalize(raw, mode);
+      const prefix=mode==='live'?'live':'rec';
+      let cursorTime=NaN;
+      if(mode==='rec'&&Number.isFinite(cursorIndex)&&recTrajectory.length){const p=recTrajectory[Math.max(0,Math.min(recTrajectory.length-1,cursorIndex))];if(p)cursorTime=Number(p.t);}
+      const status=document.getElementById(prefix+'-graph-status');
+      if(status)status.textContent=pts.length?(mode==='live'?`${pts.length} LIVE SAMPLES`:`${pts.length} RECORDED SAMPLES`):(mode==='live'?'WAITING FOR LIVE SAMPLES':'NO TRAJECTORY DATA');
+      drawOneGraph(`${prefix}-position-chart`,pts,[{key:'x',color:'#38bdf8'},{key:'y',color:'#34d399'},{key:'z',color:'#fbbf24'}],'Position (world units)',cursorTime,'No position samples received');
+      drawOneGraph(`${prefix}-speed-chart`,pts,[{key:'speed',color:'#fbbf24'}],'Speed (world units/s)',cursorTime,'Speed is unavailable until valid timestamps and poses exist');
+      drawOneGraph(`${prefix}-heading-chart`,pts,[{key:'yaw',color:'#c084fc'}],'Heading (deg)',cursorTime,'Orientation / heading is unavailable');
+      drawOneGraph(`${prefix}-uncertainty-chart`,pts,[{key:'uncertainty',color:'#fb7185'}],'Horizontal 1σ (world units)',cursorTime,'Estimator uncertainty is unavailable');
+    }
+
+    window.addEventListener('resize',()=>{drawTrajectoryGraphs('live');drawTrajectoryGraphs('rec',recCurrentIndex);});
+
+    // ==========================================
+    // LARGE INTERACTIVE 2D TOP-DOWN SLAM MAP
+    // Uses the estimator's X-Z floor plane without clamping coordinates.
+    // ==========================================
+    const topMapViews = { live: { scale: 1, panX: 0, panY: 0, fitted: false }, rec: { scale: 1, panX: 0, panY: 0, fitted: false } };
+    function topMapCanvas(id) {
+      const c = document.getElementById(id); if (!c) return null;
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const w = Math.max(320, c.clientWidth || 900), h = Math.max(280, c.clientHeight || 440);
+      if (c.width !== Math.round(w*dpr) || c.height !== Math.round(h*dpr)) { c.width=Math.round(w*dpr); c.height=Math.round(h*dpr); }
+      const ctx=c.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0); return {c,ctx,w,h};
+    }
+    function fitTopMap(mode) { topMapViews[mode].fitted=false; drawTopMap(mode); }
+    function resetTopMap(mode) { topMapViews[mode]={scale:1,panX:0,panY:0,fitted:false}; drawTopMap(mode); }
+    function drawTopMap(mode) {
+      const id = mode === 'live' ? 'live-top-map' : 'rec-top-map';
+      const out = topMapCanvas(id);
+      if (!out) return;
+      const { ctx, w, h } = out;
+      const view = topMapViews[mode];
+      // The live EKF is Y-up (floor X-Z); the offline MSCKF pipeline is Z-up (floor X-Y).
+      const verticalKey = mode === 'live' ? 'z' : 'y';
+      const verticalLabel = mode === 'live' ? 'Z' : 'Y';
+      const raw = mode === 'live' ? liveTrajPoints : recTrajectory;
+      const pts = (raw || []).map(p => ({ x: Number(p.x), v: Number(p[verticalKey]) }))
+        .filter(p => Number.isFinite(p.x) && Number.isFinite(p.v));
+      const activeIndex = pts.length ? (mode === 'rec' ? Math.max(0, Math.min(recCurrentIndex, pts.length - 1)) : pts.length - 1) : -1;
+      const current = activeIndex >= 0 ? pts[activeIndex] : null;
+      const markers = [];
+      const group = mode === 'live' ? liveMarkerMeshes : recMarkerGroup;
+      if (group) {
+        const objects = mode === 'live' ? Object.values(group) : (group.children || []);
+        objects.forEach((o, i) => {
+          if (!o || !o.position) return;
+          const x = Number(o.position.x), v = Number(o.position[verticalKey]);
+          if (Number.isFinite(x) && Number.isFinite(v)) {
+            markers.push({ x, v, id: (o.userData && o.userData.markerId !== undefined) ? o.userData.markerId : (o.name || i) });
+          }
+        });
+      }
+
+      let minX = -1, maxX = 1, minV = -1, maxV = 1;
+      const all = pts.concat(markers);
+      if (all.length) {
+        minX = Math.min(...all.map(p => p.x)); maxX = Math.max(...all.map(p => p.x));
+        minV = Math.min(...all.map(p => p.v)); maxV = Math.max(...all.map(p => p.v));
+      }
+      const span = Math.max(1, maxX - minX, maxV - minV);
+      const pad = Math.max(0.35, span * 0.14);
+      minX -= pad; maxX += pad; minV -= pad; maxV += pad;
+
+      const margin = { l: 64, r: 28, t: 28, b: 48 };
+      const plotW = Math.max(100, w - margin.l - margin.r);
+      const plotH = Math.max(100, h - margin.t - margin.b);
+      const fitScale = Math.min(plotW / (maxX - minX), plotH / (maxV - minV));
+      if (!view.fitted) { view.scale = 1; view.panX = 0; view.panY = 0; view.fitted = true; }
+      const scale = fitScale * view.scale;
+      const centerX = (minX + maxX) / 2, centerV = (minV + maxV) / 2;
+      const originX = margin.l + plotW / 2 + (view.panX || 0);
+      const originY = margin.t + plotH / 2 + (view.panY || 0);
+      const toS = (x, v) => [originX + (x - centerX) * scale, originY - (v - centerV) * scale];
 
       ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = '#070c18'; ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#0b1424'; ctx.fillRect(margin.l, margin.t, plotW, plotH);
+      ctx.save(); ctx.beginPath(); ctx.rect(margin.l, margin.t, plotW, plotH); ctx.clip();
 
-      // Margins & Dimensions (Room 4m wide: X in [-2, +2], 5m deep: Z in [0, 5])
-      const padX = 14, padY = 16;
-      const drawW = w - 2 * padX;
-      const drawH = h - 2 * padY;
-
-      function toScreen(x, z) {
-        // Clamp strictly to room bounds [-2.0, 2.0] and [0.0, 5.0] so points never render off-canvas
-        const cx = Math.max(-2.0, Math.min(2.0, Number.isFinite(x) ? x : 0.0));
-        const cz = Math.max(0.0, Math.min(5.0, Number.isFinite(z) ? z : 2.5));
-        const sx = padX + ((cx + 2.0) / 4.0) * drawW;
-        const sy = padY + (1.0 - (cz / 5.0)) * drawH;
-        return [sx, sy];
+      const step = scale > 260 ? 0.25 : scale > 130 ? 0.5 : 1;
+      const gx0 = Math.floor(minX / step) * step, gx1 = Math.ceil(maxX / step) * step;
+      const gv0 = Math.floor(minV / step) * step, gv1 = Math.ceil(maxV / step) * step;
+      ctx.font = '10px ui-monospace, monospace'; ctx.lineWidth = 1;
+      for (let x = gx0; x <= gx1 + 1e-8; x += step) {
+        const [sx] = toS(x, 0);
+        ctx.strokeStyle = Math.abs(x) < 1e-8 ? 'rgba(248,113,113,.90)' : 'rgba(148,163,184,.16)';
+        ctx.beginPath(); ctx.moveTo(sx, margin.t); ctx.lineTo(sx, h - margin.b); ctx.stroke();
+      }
+      for (let v = gv0; v <= gv1 + 1e-8; v += step) {
+        const [, sy] = toS(0, v);
+        ctx.strokeStyle = Math.abs(v) < 1e-8 ? 'rgba(52,211,153,.90)' : 'rgba(148,163,184,.16)';
+        ctx.beginPath(); ctx.moveTo(margin.l, sy); ctx.lineTo(w - margin.r, sy); ctx.stroke();
       }
 
-      // 1. Dark Room Floor Background
-      ctx.fillStyle = '#070c18';
-      ctx.fillRect(padX, padY, drawW, drawH);
+      // Draw the estimated path exactly as supplied: no room-bound clamping or artificial smoothing.
+      if (pts.length) {
+        const drawPath = (list, color, width, glow=0) => {
+          if (!list.length) return;
+          ctx.beginPath(); list.forEach((p, i) => { const [sx, sy] = toS(p.x, p.v); if (i) ctx.lineTo(sx, sy); else ctx.moveTo(sx, sy); });
+          ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.shadowColor = color; ctx.shadowBlur = glow; ctx.stroke(); ctx.shadowBlur = 0;
+        };
+        if (mode === 'rec') {
+          drawPath(pts, 'rgba(100,116,139,.55)', 2, 0);
+          drawPath(pts.slice(0, activeIndex + 1), '#22d3ee', 3, 7);
+          const finish = toS(pts[pts.length - 1].x, pts[pts.length - 1].v);
+          ctx.fillStyle = '#94a3b8'; ctx.beginPath(); ctx.arc(finish[0], finish[1], 4, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#94a3b8'; ctx.font = '10px Outfit, sans-serif'; ctx.textAlign = 'left'; ctx.fillText('END', finish[0] + 7, finish[1] + 12);
+        } else {
+          drawPath(pts, '#22d3ee', 3, 7);
+        }
 
-      // 2. 1-Meter Metric Grid Lines
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.12)';
-      // Vertical grid (X = -1, 0, 1)
-      [-1, 0, 1].forEach(gx => {
-        const [gxScreen] = toScreen(gx, 0);
-        ctx.beginPath();
-        ctx.moveTo(gxScreen, padY);
-        ctx.lineTo(gxScreen, padY + drawH);
-        ctx.stroke();
-      });
-      // Horizontal grid (Z = 1, 2, 3, 4)
-      [1, 2, 3, 4].forEach(gz => {
-        const [, gzScreen] = toScreen(0, gz);
-        ctx.beginPath();
-        ctx.moveTo(padX, gzScreen);
-        ctx.lineTo(padX + drawW, gzScreen);
-        ctx.stroke();
-      });
+        const first = toS(pts[0].x, pts[0].v);
+        ctx.fillStyle = '#fbbf24'; ctx.beginPath(); ctx.arc(first[0], first[1], 6, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fbbf24'; ctx.textAlign = 'left'; ctx.font = '11px Outfit, sans-serif'; ctx.fillText('START', first[0] + 10, first[1] - 9);
 
-      // 3. Room Boundary Walls
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(padX, padY, drawW, drawH);
+        const cur = toS(current.x, current.v);
+        ctx.fillStyle = '#fb7185'; ctx.beginPath(); ctx.arc(cur[0], cur[1], 8, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.fillStyle = '#fb7185'; ctx.fillText('CURRENT', cur[0] + 11, cur[1] - 10);
 
-      // Front & Back Wall Labels
-      ctx.fillStyle = '#64748b';
-      ctx.font = '8px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('FRONT (Z=5m)', w / 2, padY - 5);
-      ctx.fillText('DOOR (Z=0m)', w / 2, h - 4);
-
-      // 4. Wall ArUco Markers
-      const markers = [
-        { id: 0, x: 0.0, z: 4.5, label: 'M0' },
-        { id: 1, x: 1.2, z: 4.5, label: 'M1' },
-        { id: 2, x: 2.0, z: 2.5, label: 'M2' },
-        { id: 3, x: 0.0, z: 0.5, label: 'M3' },
-        { id: 4, x: -2.0, z: 2.5, label: 'M4' },
-        { id: 5, x: -1.8, z: 3.8, label: 'M5' }
-      ];
+        // Heading: quaternion yaw uses the up-axis of the selected estimator frame.
+        const last = (raw && raw.length) ? raw[Math.min(activeIndex, raw.length - 1)] : null;
+        let direction = null;
+        if (last && [last.qx, last.qy, last.qz, last.qw].every(v => Number.isFinite(Number(v)))) {
+          const qx = Number(last.qx), qy = Number(last.qy), qz = Number(last.qz), qw = Number(last.qw);
+          if (mode === 'live') {
+            const yaw = Math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qz * qz));
+            direction = { dx: Math.sin(yaw), dv: Math.cos(yaw) };
+          } else {
+            const yaw = Math.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz));
+            direction = { dx: Math.cos(yaw), dv: Math.sin(yaw) };
+          }
+        }
+        if (!direction && pts.length > 1) {
+          const prev = pts[pts.length - 2], dx = current.x - prev.x, dv = current.v - prev.v, norm = Math.hypot(dx, dv);
+          if (norm > 1e-6) direction = { dx: dx / norm, dv: dv / norm };
+        }
+        if (direction) {
+          const tip = toS(current.x + direction.dx * 0.48, current.v + direction.dv * 0.48);
+          ctx.strokeStyle = '#fb7185'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(cur[0], cur[1]); ctx.lineTo(tip[0], tip[1]); ctx.stroke();
+          const a = Math.atan2(tip[1] - cur[1], tip[0] - cur[0]);
+          ctx.fillStyle = '#fb7185'; ctx.beginPath(); ctx.moveTo(tip[0], tip[1]);
+          ctx.lineTo(tip[0] - 10 * Math.cos(a - .48), tip[1] - 10 * Math.sin(a - .48));
+          ctx.lineTo(tip[0] - 10 * Math.cos(a + .48), tip[1] - 10 * Math.sin(a + .48)); ctx.closePath(); ctx.fill();
+        }
+      }
 
       markers.forEach(m => {
-        const [mx, my] = toScreen(m.x, m.z);
-        const isVis = st.visible_markers && st.visible_markers.includes(m.id);
-
-        if (isVis) {
-          // Glowing green detection ring
-          ctx.beginPath();
-          ctx.arc(mx, my, 7, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(16, 185, 129, 0.35)';
-          ctx.fill();
-          ctx.strokeStyle = '#10b981';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-        }
-
-        // Marker box
-        ctx.fillStyle = isVis ? '#10b981' : '#ffffff';
-        ctx.fillRect(mx - 3, my - 3, 6, 6);
-
-        // Marker ID label
-        ctx.fillStyle = isVis ? '#34d399' : '#94a3b8';
-        ctx.font = 'bold 8px monospace';
-        ctx.fillText(m.label, mx + 8, my + 3);
+        const [sx, sy] = toS(m.x, m.v);
+        ctx.fillStyle = '#34d399'; ctx.beginPath(); ctx.arc(sx, sy, 7, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#d1fae5'; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.fillStyle = '#a7f3d0'; ctx.font = '11px Outfit, sans-serif'; ctx.textAlign = 'left'; ctx.fillText('M' + m.id, sx + 10, sy + 4);
       });
+      ctx.restore();
 
-      // 5. Traveled Trajectory Path
-      if (liveTrajPoints.length > 1) {
-        // Shadow path
-        ctx.beginPath();
-        const [s0x, s0y] = toScreen(liveTrajPoints[0].x, liveTrajPoints[0].z);
-        ctx.moveTo(s0x, s0y);
-        for (let i = 1; i < liveTrajPoints.length; i++) {
-          const [px, py] = toScreen(liveTrajPoints[i].x, liveTrajPoints[i].z);
-          ctx.lineTo(px, py);
-        }
-        ctx.strokeStyle = 'rgba(0, 245, 255, 0.35)';
-        ctx.lineWidth = 4;
-        ctx.stroke();
-
-        // Sharp neon cyan track
-        ctx.strokeStyle = '#00f5ff';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        // 6. Start Waypoint
-        ctx.beginPath();
-        ctx.arc(s0x, s0y, 4, 0, Math.PI * 2);
-        ctx.fillStyle = '#22c55e';
-        ctx.fill();
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = '#22c55e';
-        ctx.font = 'bold 7px sans-serif';
-        ctx.fillText('START', s0x, s0y - 6);
+      // Numeric axis ticks and origin are drawn outside the clipped map area.
+      ctx.font = '10px ui-monospace, monospace'; ctx.fillStyle = '#94a3b8'; ctx.textAlign = 'center';
+      for (let x = gx0; x <= gx1 + 1e-8; x += step) { const [sx] = toS(x, 0); if (sx >= margin.l && sx <= w - margin.r) ctx.fillText(x.toFixed(step < 1 ? 2 : 0), sx, h - 25); }
+      ctx.textAlign = 'right';
+      for (let v = gv0; v <= gv1 + 1e-8; v += step) { const [, sy] = toS(0, v); if (sy >= margin.t + 8 && sy <= h - margin.b) ctx.fillText(v.toFixed(step < 1 ? 2 : 0), margin.l - 8, sy + 3); }
+      const origin = toS(0, 0);
+      if (origin[0] >= margin.l && origin[0] <= w - margin.r && origin[1] >= margin.t && origin[1] <= h - margin.b) {
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(origin[0], origin[1], 3.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#e2e8f0'; ctx.textAlign = 'left'; ctx.fillText('O (0,0)', origin[0] + 7, origin[1] + 14);
       }
+      ctx.font = '12px Outfit, sans-serif'; ctx.textAlign = 'right'; ctx.fillStyle = '#f87171'; ctx.fillText('X →', w - 12, h - 8);
+      ctx.textAlign = 'left'; ctx.fillStyle = '#34d399'; ctx.fillText(verticalLabel + ' ↑', margin.l + 8, margin.t + 15);
 
-      // 7. Current Position & Direction
-      const [curX, curY] = toScreen(st.pos[0], st.pos[2]);
-
-      // Pulsing position beacon
-      ctx.beginPath();
-      ctx.arc(curX, curY, 6, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(239, 68, 68, 0.4)';
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.arc(curX, curY, 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#ef4444';
-      ctx.fill();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      // Heading arrow from yaw
-      const yawRad = (st.yaw_deg || 0) * (Math.PI / 180);
-      const arrowLen = 14;
-      const headX = curX + Math.sin(yawRad) * arrowLen;
-      const headY = curY - Math.cos(yawRad) * arrowLen;
-
-      ctx.beginPath();
-      ctx.moveTo(curX, curY);
-      ctx.lineTo(headX, headY);
-      ctx.strokeStyle = '#fbbf24';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      // Arrow head
-      ctx.beginPath();
-      ctx.arc(headX, headY, 2.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#fbbf24';
-      ctx.fill();
+      const status = document.getElementById(mode === 'live' ? 'live-top-map-status' : 'rec-top-map-status');
+      if (status) status.textContent = `${pts.length} trajectory samples · ${markers.length} mapped objects · ${mode === 'live' ? 'X–Z floor (Y-up live EKF)' : `frame ${activeIndex + 1}/${pts.length} · X–Y floor (Z-up offline MSCKF)`} · equal axis scale · coordinates are unverified until calibration and room survey are validated.`;
     }
+    function bindTopMapInteractions(id,mode){const c=document.getElementById(id);if(!c||c.dataset.mapBound)return;c.dataset.mapBound='1';let drag=null;c.addEventListener('wheel',e=>{e.preventDefault();const v=topMapViews[mode];v.scale=Math.max(.25,Math.min(8,v.scale*(e.deltaY<0?1.12:.89)));drawTopMap(mode);},{passive:false});c.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,px:topMapViews[mode].panX,py:topMapViews[mode].panY};c.setPointerCapture(e.pointerId);});c.addEventListener('pointermove',e=>{if(!drag)return;topMapViews[mode].panX=drag.px+e.clientX-drag.x;topMapViews[mode].panY=drag.py+e.clientY-drag.y;drawTopMap(mode);});c.addEventListener('pointerup',()=>drag=null);c.addEventListener('pointercancel',()=>drag=null);}
+    window.addEventListener('resize',()=>{drawTopMap('live');drawTopMap('rec');});
 
     // ==========================================
     // THREE.JS: RECORDED SESSIONS VIEWER
@@ -2123,6 +2380,8 @@
         const framesData = await framesRes.json();
 
         recTrajectory = trajData.trajectory || [];
+        drawTrajectoryGraphs('rec', 0);
+        drawTopMap('rec');
         recFrames = framesData.frames || [];
 
         renderRecorded3D(trajData);
@@ -2320,123 +2579,9 @@
         }
       }
 
-      // 5. Update 2D Minimap Radar
-      drawRecMinimap(tIdx, distSoFar);
-    }
-
-    function drawRecMinimap(currentIndex, distSoFar) {
-      const canvas = document.getElementById('rec-minimap-canvas');
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      const w = canvas.width, h = canvas.height;
-      ctx.clearRect(0, 0, w, h);
-
-      // Boundaries: X: -2.0 to +2.0m (width 4m), Z: 0.0 to 5.0m (length 5m)
-      const margin = 14;
-      const mapW = w - 2 * margin;
-      const mapH = h - 2 * margin;
-
-      function toC(x, z) {
-        const cx = margin + ((x + 2.0) / 4.0) * mapW;
-        const cy = (h - margin) - (z / 5.0) * mapH;
-        return [cx, cy];
-      }
-
-      // Room Box
-      ctx.fillStyle = '#070b14';
-      ctx.fillRect(margin, margin, mapW, mapH);
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(margin, margin, mapW, mapH);
-
-      // Door & Front Wall Tags
-      ctx.fillStyle = '#64748b';
-      ctx.font = '8px monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText('DOOR (Z=0m)', w / 2, h - 3);
-      ctx.fillText('FRONT (Z=5m)', w / 2, 10);
-
-      // Grid
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
-      ctx.lineWidth = 1;
-      for (let z = 1; z < 5; z++) {
-        const [_, gy] = toC(0, z);
-        ctx.beginPath(); ctx.moveTo(margin, gy); ctx.lineTo(margin + mapW, gy); ctx.stroke();
-      }
-      for (let x = -1; x <= 1; x++) {
-        const [gx, _] = toC(x, 0);
-        ctx.beginPath(); ctx.moveTo(gx, margin); ctx.lineTo(gx, h - margin); ctx.stroke();
-      }
-
-      // Surveyed Wall Markers
-      const wallMarkers = [
-        { id: 0, x: 0.0, z: 4.5 },
-        { id: 1, x: 1.2, z: 4.5 },
-        { id: 2, x: 2.0, z: 2.5 },
-        { id: 3, x: 0.0, z: 0.5 },
-        { id: 4, x: -2.0, z: 1.5 },
-        { id: 5, x: -2.0, z: 3.5 }
-      ];
-      wallMarkers.forEach(m => {
-        const [mx, my] = toC(m.x, m.z);
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(mx - 3, my - 3, 6, 6);
-        ctx.strokeStyle = '#38bdf8';
-        ctx.strokeRect(mx - 3, my - 3, 6, 6);
-        ctx.fillStyle = '#94a3b8';
-        ctx.font = '7px monospace';
-        ctx.fillText(`M${m.id}`, mx + 8, my + 3);
-      });
-
-      // Complete Trajectory Path (Smooth Spline)
-      if (recTrajectory.length >= 2) {
-        ctx.beginPath();
-        ctx.strokeStyle = 'rgba(0, 245, 255, 0.35)';
-        ctx.lineWidth = 1.5;
-        const [x0, y0] = toC(recTrajectory[0].x, recTrajectory[0].z);
-        ctx.moveTo(x0, y0);
-        for (let i = 1; i < recTrajectory.length; i++) {
-          const [cx, cy] = toC(recTrajectory[i].x, recTrajectory[i].z);
-          ctx.lineTo(cx, cy);
-        }
-        ctx.stroke();
-
-        // Traveled segment
-        ctx.beginPath();
-        ctx.strokeStyle = '#00f5ff';
-        ctx.lineWidth = 2.5;
-        ctx.shadowColor = '#00f5ff';
-        ctx.shadowBlur = 4;
-        ctx.moveTo(x0, y0);
-        for (let i = 1; i <= currentIndex && i < recTrajectory.length; i++) {
-          const [cx, cy] = toC(recTrajectory[i].x, recTrajectory[i].z);
-          ctx.lineTo(cx, cy);
-        }
-        ctx.stroke();
-        ctx.shadowBlur = 0;
-      }
-
-      // Phone Position Pin
-      if (recTrajectory.length > 0) {
-        const curPt = recTrajectory[Math.min(currentIndex, recTrajectory.length - 1)];
-        const [px, py] = toC(curPt.x, curPt.z);
-
-        ctx.beginPath();
-        ctx.arc(px, py, 6, 0, 2 * Math.PI);
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(px, py, 3.5, 0, 2 * Math.PI);
-        ctx.fillStyle = '#ef4444';
-        ctx.fill();
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-      }
-
-      document.getElementById('rec-radar-dist-tag').innerText = `${distSoFar.toFixed(2)} m`;
-      document.getElementById('rec-radar-idx-tag').innerText = `Pt: ${currentIndex + 1} / ${recTrajectory.length}`;
+      // 5. Update the synchronized recorded 2D map and graphs
+      bindTopMapInteractions('rec-top-map','rec'); drawTopMap('rec');
+      drawTrajectoryGraphs('rec', tIdx);
     }
 
     // ==========================================
